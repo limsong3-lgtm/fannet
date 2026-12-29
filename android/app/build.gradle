@@ -10,8 +10,8 @@ android {
         applicationId "net.fannet.gamma"
         minSdk 24
         targetSdk 34
-        versionCode 9
-        versionName "0.9-live"
+        versionCode 10
+        versionName "0.10-live"
     }
 
     buildFeatures {
@@ -30,3 +30,6 @@ android {
     }
 }
 
+dependencies {
+    implementation "androidx.core:core:1.12.0"
+}

@@ -1,19 +1,29 @@
 package net.fannet.gamma;
 
 import android.app.Activity;
+import android.Manifest;
 import android.app.AlertDialog;
 import android.content.Intent;
+import android.content.pm.PackageManager;
 import android.graphics.Bitmap;
 import android.net.Uri;
 import android.os.Bundle;
+import android.provider.MediaStore;
 import android.webkit.CookieManager;
 import android.webkit.JsResult;
+import android.webkit.PermissionRequest;
+import android.webkit.ValueCallback;
 import android.webkit.WebChromeClient;
 import android.webkit.WebResourceError;
 import android.webkit.WebResourceRequest;
 import android.webkit.WebSettings;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
+
+import androidx.core.content.FileProvider;
+
+import java.io.File;
+import java.util.ArrayList;
 
 /**
  * Fannet Android test build: the live Fannet app (https://app.fannet.co) shown full screen.
@@ -25,6 +35,15 @@ public class MainActivity extends Activity {
     private static final String START = "https://" + HOST + "/";
     private WebView web;
     private boolean offlineShown = false;
+
+    // Photo picking for <input type="file"> (ID photo, selfie, profile photo)
+    private static final int REQ_FILE = 41;
+    private static final int REQ_CAMERA_FOR_FILE = 42;
+    private static final int REQ_CAMERA_FOR_PAGE = 43;
+    private ValueCallback<Uri[]> fileCallback;
+    private WebChromeClient.FileChooserParams fileParams;
+    private Uri cameraUri;
+    private PermissionRequest pagePermission;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -84,11 +103,116 @@ public class MainActivity extends Activity {
                         .setOnCancelListener(d -> result.cancel()).show();
                 return true;
             }
+
+            /** Photo / Upload buttons on the page: open the camera or the phone's photo picker. */
+            @Override
+            public boolean onShowFileChooser(WebView view, ValueCallback<Uri[]> callback, FileChooserParams params) {
+                if (fileCallback != null) fileCallback.onReceiveValue(null);
+                fileCallback = callback;
+                fileParams = params;
+                if (params.isCaptureEnabled() && !hasCamera()) {
+                    requestPermissions(new String[]{Manifest.permission.CAMERA}, REQ_CAMERA_FOR_FILE);
+                } else {
+                    openChooser();
+                }
+                return true;
+            }
+
+            /** In-page camera (live selfie preview): ask Android for the camera, then let the page use it. */
+            @Override
+            public void onPermissionRequest(final PermissionRequest request) {
+                boolean wantsCamera = false;
+                for (String r : request.getResources()) if (PermissionRequest.RESOURCE_VIDEO_CAPTURE.equals(r)) wantsCamera = true;
+                if (!wantsCamera || !HOST.equals(request.getOrigin().getHost())) { request.deny(); return; }
+                if (hasCamera()) { request.grant(new String[]{PermissionRequest.RESOURCE_VIDEO_CAPTURE}); return; }
+                pagePermission = request;
+                requestPermissions(new String[]{Manifest.permission.CAMERA}, REQ_CAMERA_FOR_PAGE);
+            }
         });
 
         setContentView(web);
         if (savedInstanceState != null) web.restoreState(savedInstanceState);
         else web.loadUrl(START);
+    }
+
+    private boolean hasCamera() {
+        return checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED;
+    }
+
+    /** Camera intent that saves a full-size photo into this app's cache, or null if there is no camera app. */
+    private Intent cameraIntent() {
+        if (!hasCamera()) return null;
+        try {
+            File dir = new File(getCacheDir(), "photos");
+            if (!dir.exists()) dir.mkdirs();
+            File[] old = dir.listFiles();
+            if (old != null) for (File f : old) f.delete();      // keep only the newest photo
+            File f = new File(dir, "photo-" + System.currentTimeMillis() + ".jpg");
+            cameraUri = FileProvider.getUriForFile(this, getPackageName() + ".photos", f);
+            Intent i = new Intent(MediaStore.ACTION_IMAGE_CAPTURE);
+            i.putExtra(MediaStore.EXTRA_OUTPUT, cameraUri);
+            i.addFlags(Intent.FLAG_GRANT_WRITE_URI_PERMISSION | Intent.FLAG_GRANT_READ_URI_PERMISSION);
+            return i;
+        } catch (Exception e) {
+            cameraUri = null;
+            return null;
+        }
+    }
+
+    /** "Take photo" opens the camera straight away; "Upload" opens the gallery, with the camera also offered. */
+    private void openChooser() {
+        if (fileCallback == null) return;
+        Intent cam = cameraIntent();
+        Intent go;
+        if (fileParams != null && fileParams.isCaptureEnabled() && cam != null) {
+            go = cam;
+        } else {
+            Intent pick = new Intent(Intent.ACTION_GET_CONTENT);
+            pick.addCategory(Intent.CATEGORY_OPENABLE);
+            pick.setType("image/*");
+            go = Intent.createChooser(pick, null);
+            if (cam != null) go.putExtra(Intent.EXTRA_INITIAL_INTENTS, new Intent[]{cam});
+        }
+        try {
+            startActivityForResult(go, REQ_FILE);
+        } catch (Exception e) {
+            fileCallback.onReceiveValue(null);
+            fileCallback = null;
+        }
+    }
+
+    @Override
+    protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+        super.onActivityResult(requestCode, resultCode, data);
+        if (requestCode != REQ_FILE || fileCallback == null) return;
+        Uri[] result = null;
+        if (resultCode == RESULT_OK) {
+            if (data != null && data.getClipData() != null) {
+                ArrayList<Uri> list = new ArrayList<>();
+                for (int i = 0; i < data.getClipData().getItemCount(); i++) list.add(data.getClipData().getItemAt(i).getUri());
+                result = list.toArray(new Uri[0]);
+            } else if (data != null && data.getData() != null) {
+                result = new Uri[]{data.getData()};
+            } else if (cameraUri != null) {
+                result = new Uri[]{cameraUri};                    // camera saved to our file
+            }
+        }
+        fileCallback.onReceiveValue(result);
+        fileCallback = null;
+        fileParams = null;
+    }
+
+    @Override
+    public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grantResults) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults);
+        boolean ok = grantResults.length > 0 && grantResults[0] == PackageManager.PERMISSION_GRANTED;
+        if (requestCode == REQ_CAMERA_FOR_FILE) {
+            openChooser();                                        // without the camera this still offers the gallery
+        } else if (requestCode == REQ_CAMERA_FOR_PAGE && pagePermission != null) {
+            if (ok) pagePermission.grant(new String[]{PermissionRequest.RESOURCE_VIDEO_CAPTURE});
+            else pagePermission.deny();
+            pagePermission = null;
+        }
     }
 
     /** Shown when the phone has no connection; the button tries the live app again. */
